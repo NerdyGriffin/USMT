@@ -232,9 +232,28 @@ try {
         }
     }
 
-    # Set once a usable capture is sitting in staging but could not be published,
-    # so the cleanup below keeps it instead of deleting a good capture.
+    # Set while the staging folder holds something not yet safely elsewhere (a
+    # usable capture that could not be published, or failure logs that could not
+    # be archived), so the cleanup below keeps it instead of deleting it.
     $keepStaging = $false
+
+    # scanstate leaves only its own destination out of the scan. The published
+    # store now lives outside that destination, so exclude the whole store root
+    # for this run; otherwise a root inside a migrated folder (e.g. Documents)
+    # would have the existing store captured into the new one on every run.
+    $storeExcludeXml = $null
+    if ($localStaged) {
+        if (-not (Test-Path -LiteralPath $stagingRoot)) {
+            New-Item -Path $stagingRoot -ItemType Directory -Force | Out-Null
+        }
+        $candidate = "$workPath.exclude.xml"
+        if (New-UsmtStoreExcludeXml -StoreRoot $storeRoot -Path $candidate) {
+            $storeExcludeXml = $candidate
+            Test-UsmtXmlFile -Path $storeExcludeXml | Out-Null
+            $excludeXmlPaths += $storeExcludeXml
+            Write-Log "Excluding the store root $storeRoot from the capture." 'INFO'
+        }
+    }
 
     $session = New-UsmtSession -ComputerName $sourceComputer -Credential $Credential
     try {
@@ -281,11 +300,20 @@ try {
             # folder and the durable store has not been touched yet.
             if ($scanDisposition -eq 'Failure') {
                 Write-Log "scanstate failed; the existing store (if any) at $storePath is untouched. Copying diagnostic logs to $failedLogPath ..." 'INFO'
-                $rc = Copy-MigStore -Direction 'Upload' -WorkPath $workPath -StorePath $failedLogPath `
-                    -File @('scan_all.log', 'list_all.log', 'prog_all.log', 'MigLog.xml')
-                if (-not (Test-UsmtRobocopyOk -ExitCode $rc)) {
-                    throw "robocopy failed (exit $rc) copying diagnostic logs to '$failedLogPath'. scanstate itself returned exit code $scanExit; the existing store was not modified."
+                # Keep staging until the logs are safely archived: if the copy
+                # fails or throws, staging holds the only copy of them.
+                $keepStaging = $true
+                try {
+                    $rc = Copy-MigStore -Direction 'Upload' -WorkPath $workPath -StorePath $failedLogPath `
+                        -File @('scan_all.log', 'list_all.log', 'prog_all.log', 'MigLog.xml')
+                    if (-not (Test-UsmtRobocopyOk -ExitCode $rc)) {
+                        throw "robocopy failed (exit $rc) copying diagnostic logs to '$failedLogPath'. scanstate itself returned exit code $scanExit; the existing store was not modified."
+                    }
+                } catch {
+                    Write-Log "The diagnostic logs could not be copied to $failedLogPath. They have been kept, with the failed capture, at $workPath." 'ERROR'
+                    throw
                 }
+                $keepStaging = $false
             } else {
                 Write-Log "Publishing the capture to $storePath ..." 'INFO'
                 try {
@@ -338,9 +366,18 @@ try {
                 Write-Log "Could not remove the staging folder $workPath ($($_.Exception.Message)). Delete it by hand." 'WARN'
             }
         }
-        if ($localStaged -and (Test-Path -LiteralPath $stagingRoot) -and
-            -not @(Get-ChildItem -LiteralPath $stagingRoot -Force).Count) {
-            Remove-Item -LiteralPath $stagingRoot -Force -ErrorAction SilentlyContinue
+        if ($storeExcludeXml -and (Test-Path -LiteralPath $storeExcludeXml)) {
+            Remove-Item -LiteralPath $storeExcludeXml -Force -ErrorAction SilentlyContinue
+        }
+        # Drop the shared staging root if nothing is left in it. A non-recursive
+        # delete fails (never prompts, never removes content) when another capture
+        # is using it, so there is no check-then-delete race.
+        if ($localStaged) {
+            try {
+                [System.IO.Directory]::Delete((Convert-Path -LiteralPath $stagingRoot), $false)
+            } catch {
+                Write-Verbose "Staging root $stagingRoot was left in place: $($_.Exception.Message)"
+            }
         }
     }
 } finally {

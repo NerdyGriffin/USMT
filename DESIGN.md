@@ -170,7 +170,11 @@ path, and the store is only replaced after the exit code is classified as usable
   A failed capture leaves the store untouched and its logs go to
   `<MigStoreLocalPath>\<StoreName>.failed\<FileDateTime>\`. The staging folder is
   removed afterwards, except when a usable capture could not be published (e.g. the
-  store folder is in use): then it is kept and its path is logged.
+  store folder is in use, or the failure logs could not be copied out): then it is
+  kept and its path is logged. Because the published store is no longer scanstate's
+  destination, each run also passes a generated exclude rule for
+  `<MigStoreLocalPath>\* [*]` (`New-UsmtStoreExcludeXml`), so a store root inside a
+  migrated folder is not captured into the new store.
 
 ## Setup.ps1
 

@@ -631,6 +631,79 @@ function Publish-UsmtLocalStore {
     }
 }
 
+function New-UsmtStoreExcludeXml {
+    <#
+    .SYNOPSIS
+        Writes a per-run exclude rule that keeps the local store root out of the
+        capture.
+    .DESCRIPTION
+        A staged local capture writes to <StoreRoot>\.staging\<unique>, and
+        scanstate only leaves its own destination out of the scan. If the store
+        root sits in a location the migration XML collects (e.g. under a profile's
+        Documents folder), the published store and other stores beside it would be
+        captured into the new store, which then grows on every run. This writes an
+        unconditionalExclude for "<StoreRoot>\* [*]" to pass to scanstate with /i:.
+
+        Returns $true when the rule was written. Returns $false, writing nothing,
+        when no rule is needed or one cannot be expressed safely:
+          - the root is not on a local fixed drive (scanstate /localonly already
+            skips network and removable locations);
+          - the path contains characters that are special in a USMT pattern
+            (% * ? [ ]); a warning is written in that case.
+    .PARAMETER StoreRoot
+        Local store root (e.g. <repo>\MigStore) to exclude, with everything in it.
+    .PARAMETER Path
+        File to write the rule to. Its folder must exist.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory)]
+        [string]$StoreRoot,
+
+        [Parameter(Mandatory)]
+        [string]$Path
+    )
+
+    $root = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($StoreRoot).TrimEnd('\')
+    $file = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($Path)
+
+    if ($root -notmatch '^[A-Za-z]:\\') { return $false }
+    try {
+        $drive = New-Object System.IO.DriveInfo ($root.Substring(0, 2))
+        if ($drive.DriveType -ne [System.IO.DriveType]::Fixed) { return $false }
+    } catch {
+        return $false
+    }
+
+    if ($root -match '[%*?\[\]]') {
+        Write-Warning "The store root '$root' contains characters that are special in a USMT pattern, so it cannot be excluded from the capture. If it lies inside a folder that is migrated, existing stores will be captured into the new one. Use a store root without % * ? [ ] to avoid this."
+        return $false
+    }
+
+    $pattern = [System.Security.SecurityElement]::Escape("$root\* [*]")
+    $xml = @"
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Generated per run by Backup-UserState.ps1. Keeps the migration store root out of the capture. -->
+<migration urlid="http://www.microsoft.com/migration/1.0/migxmlext/exclude_migstore_root">
+  <component type="Documents" context="UserAndSystem">
+    <displayName>Exclude the migration store root</displayName>
+    <role role="Data">
+      <rules>
+        <unconditionalExclude>
+          <objectSet>
+            <pattern type="File">$pattern</pattern>
+          </objectSet>
+        </unconditionalExclude>
+      </rules>
+    </role>
+  </component>
+</migration>
+"@
+    [System.IO.File]::WriteAllText($file, $xml, (New-Object System.Text.UTF8Encoding $false))
+    return $true
+}
+
 #endregion
 
 #region scanstate / loadstate
@@ -922,5 +995,6 @@ Export-ModuleMember -Function `
     Resolve-UsmtTransferMethod, `
     Copy-MigStore, `
     Publish-UsmtLocalStore, `
+    New-UsmtStoreExcludeXml, `
     Invoke-UsmtScanState, `
     Invoke-UsmtLoadState
