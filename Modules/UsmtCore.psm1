@@ -553,6 +553,84 @@ function Copy-MigStore {
     return $rc
 }
 
+function Publish-UsmtLocalStore {
+    <#
+    .SYNOPSIS
+        Publishes a staged local capture to the durable store by swapping folders.
+    .DESCRIPTION
+        Local-mode captures are written to an isolated staging folder so scanstate
+        /o can never overwrite a previously-good store before the result is known.
+        This replaces the durable store with that staging folder using same-volume
+        renames, so the store is never left half-written:
+
+          1. the existing store (if any) is renamed aside,
+          2. the staging folder is renamed into place,
+          3. the old store is deleted.
+
+        If step 2 fails the old store is renamed back and the error is rethrown;
+        the staging folder is left for the caller. A failure to delete the old
+        store in step 3 is only a warning - the new store is already live.
+
+        The staging folder must be on the same volume as the store (a rename, not
+        a copy). Call this only for a usable capture (Success/CompletedWithSkips).
+    .PARAMETER StagingPath
+        Folder scanstate captured into (holds USMT\USMT.MIG and the logs).
+    .PARAMETER StorePath
+        Durable store folder to replace.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$StagingPath,
+
+        [Parameter(Mandatory)]
+        [string]$StorePath
+    )
+
+    # .NET resolves relative paths against the process directory, not the
+    # PowerShell location, so make both absolute first.
+    $staging = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($StagingPath)
+    $store   = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($StorePath)
+
+    $payload = Join-Path (Join-Path $staging 'USMT') 'USMT.MIG'
+    if (-not (Test-Path -LiteralPath $payload -PathType Leaf)) {
+        throw "Cannot publish '$staging': it does not contain USMT\USMT.MIG. The store '$store' was left untouched."
+    }
+
+    $previous = $null
+    if (Test-Path -LiteralPath $store) {
+        $previous = '{0}.previous-{1}' -f $store.TrimEnd('\'), ([guid]::NewGuid().ToString('N').Substring(0, 8))
+        try {
+            [System.IO.Directory]::Move($store, $previous)
+        } catch {
+            throw "Could not move the existing store '$store' aside ($($_.Exception.GetBaseException().Message)). Close anything using that folder and re-run. The store was left untouched."
+        }
+    }
+
+    try {
+        [System.IO.Directory]::Move($staging, $store)
+    } catch {
+        $cause = $_.Exception.GetBaseException().Message
+        if ($previous) {
+            try {
+                [System.IO.Directory]::Move($previous, $store)
+            } catch {
+                throw "Could not move the new capture '$staging' into '$store' ($cause), and the previous store could not be moved back ($($_.Exception.GetBaseException().Message)). The previous store is at '$previous'."
+            }
+            throw "Could not move the new capture '$staging' into '$store' ($cause). The previous store was put back unchanged."
+        }
+        throw "Could not move the new capture '$staging' into '$store' ($cause)."
+    }
+
+    if ($previous) {
+        try {
+            Remove-Item -LiteralPath $previous -Recurse -Force -ErrorAction Stop
+        } catch {
+            Write-Warning "The new store is in place, but the replaced store could not be deleted ($($_.Exception.GetBaseException().Message)). Delete '$previous' by hand."
+        }
+    }
+}
+
 #endregion
 
 #region scanstate / loadstate
@@ -843,5 +921,6 @@ Export-ModuleMember -Function `
     Test-UsmtRemoteWrite, `
     Resolve-UsmtTransferMethod, `
     Copy-MigStore, `
+    Publish-UsmtLocalStore, `
     Invoke-UsmtScanState, `
     Invoke-UsmtLoadState

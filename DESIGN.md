@@ -153,6 +153,25 @@ the options neutrally.
 
 `robocopy` success = exit code `< 8`; treat `>= 8` as failure and surface the code.
 
+### A failed capture never overwrites a good store
+
+`scanstate /o` never writes into the durable store. It always captures to a working
+path, and the store is only replaced after the exit code is classified as usable
+(0, or 3 with `/c`):
+
+- **Remote subject, or Network store:** the working path is separate from the store.
+  A usable capture is copied up with `robocopy /E`; a failed one uploads only the
+  diagnostic logs (`scan_all.log`, `list_all.log`, `prog_all.log`, `MigLog.xml`).
+- **Local subject, Local store:** the capture goes to a unique folder under
+  `<MigStoreLocalPath>\.staging`. A usable capture is published with
+  `Publish-UsmtLocalStore`, a same-volume folder swap (old store renamed aside, staging
+  renamed into place, old store deleted), so the store is never half-written and no
+  second copy of the payload is made. The published store holds only the new capture.
+  A failed capture leaves the store untouched and its logs go to
+  `<MigStoreLocalPath>\<StoreName>.failed\<FileDateTime>\`. The staging folder is
+  removed afterwards, except when a usable capture could not be published (e.g. the
+  store folder is in use): then it is kept and its path is logged.
+
 ## Setup.ps1
 
 1. **Acquire binaries.** If `amd64\scanstate.exe` is missing: download the Windows ADK
@@ -180,7 +199,9 @@ the options neutrally.
 - Log filename convention: `<script>.<COMPUTERNAME>.<FileDateTime>.log` under
   `LogRoot`; simple retention/rotation helper.
 - USMT's own logs (`scan_*.log`, `list_*.log`, `prog_*.log`, `load_*.log`) are kept
-  beside the store in the MigStore subfolder, as today.
+  beside the store in the MigStore subfolder, as today. The scanstate logs of a
+  failed Local-mode capture go to `<StoreName>.failed\<FileDateTime>\` instead, so
+  the logs of the good store are not overwritten.
 
 ## Compatibility
 

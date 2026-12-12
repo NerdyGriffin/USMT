@@ -13,6 +13,12 @@
     still runs ON the source machine, and the store is transferred per the
     configured TransferMethod (see the transfer abstraction in DESIGN.md).
 
+    scanstate never writes into the durable store directly. A local capture to
+    a Local store goes to a unique folder under <MigStoreLocalPath>\.staging and
+    replaces the store only when the capture is usable (exit 0 or 3). On a
+    failed capture the existing store is left untouched and the scanstate logs
+    are kept in <MigStoreLocalPath>\<StoreName>.failed\<timestamp>.
+
     scanstate always runs with /o /vsc /localonly /c and the configured verbosity.
     Exclude-rule XMLs (global DefaultExcludeRules plus any job/parameter
     ExcludeRules) are validated and applied at capture.
@@ -152,14 +158,24 @@ if ($config.MigStoreMode -eq 'Network') {
 $storePath = Join-Path $storeRoot $storeName
 
 # Working path (where scanstate actually writes; local to the subject machine).
+$localStaged   = $false
+$stagingRoot   = $null
+$failedLogPath = $null
 if (-not $isLocal) {
     $workPath = Join-Path (Join-Path $config.RemoteStagingPath 'MigStore') $storeName
 } elseif ($config.MigStoreMode -eq 'Network') {
     # Local subject, network store: stage locally, then upload.
     $workPath = Join-Path $config.MigStoreLocalPath $storeName
 } else {
-    # Local subject, local store: scanstate writes straight to the store.
-    $workPath = $storePath
+    # Local subject, local store: capture into a unique staging folder on the
+    # store's own volume, then swap it into place only if the capture is usable.
+    # scanstate /o must never write into the durable store directly - a failed
+    # capture would destroy a previously-good store.
+    $localStaged   = $true
+    $runStamp      = Get-Date -Format FileDateTime
+    $stagingRoot   = Join-Path $storeRoot '.staging'
+    $workPath      = Join-Path $stagingRoot ('{0}.{1}-{2}' -f $storeName, $runStamp, [guid]::NewGuid().ToString('N').Substring(0, 8))
+    $failedLogPath = Join-Path (Join-Path $storeRoot "$storeName.failed") $runStamp
 }
 
 # Resolve and validate exclude-rule XMLs (fail fast on a bad rule file).
@@ -207,6 +223,19 @@ try {
         New-Item -Path $storeRoot -ItemType Directory -Force | Out-Null
     }
 
+    # Staging folders left by an interrupted run are reported, never deleted
+    # here: one may belong to another capture that is still running.
+    if ($localStaged -and (Test-Path -LiteralPath $stagingRoot)) {
+        $leftover = @(Get-ChildItem -LiteralPath $stagingRoot -Directory -Force)
+        if ($leftover.Count -gt 0) {
+            Write-Log "Found $($leftover.Count) leftover staging folder(s) under $stagingRoot from earlier runs. If no other backup is running they can be deleted." 'WARN'
+        }
+    }
+
+    # Set once a usable capture is sitting in staging but could not be published,
+    # so the cleanup below keeps it instead of deleting a good capture.
+    $keepStaging = $false
+
     $session = New-UsmtSession -ComputerName $sourceComputer -Credential $Credential
     try {
         if ($session) {
@@ -227,6 +256,9 @@ try {
         # means the capture completed but some non-fatal errors were skipped - a
         # usable store, not a failure. Only other non-zero codes are fatal.
         $scanDisposition = Get-UsmtExitDisposition -ExitCode $scanExit
+        # Where the scanstate logs of a failed run end up: beside the store for a
+        # staged local capture, in the store folder itself otherwise.
+        $failureLogLocation = if ($localStaged) { $failedLogPath } else { $storePath }
         switch ($scanDisposition) {
             'Success' {
                 Write-Log "scanstate completed successfully." 'SUCCESS'
@@ -239,14 +271,35 @@ try {
             }
         }
 
-        # Bring results to the durable store (skipped when work == store). On a
-        # usable capture (Success/CompletedWithSkips) publish the whole store; on
-        # failure copy ONLY the diagnostic logs, so a partial/unusable capture
-        # never overwrites a previously-good store's payload (USMT\USMT.MIG) - the
-        # logs still come back for diagnosis. (In Local mode with work == store the
-        # transfer is skipped entirely, and scanstate /o has already overwritten
-        # the store in place; protecting a prior store there would need staging.)
-        if ($session -or ($workPath -ne $storePath)) {
+        # Bring results to the durable store. On a usable capture
+        # (Success/CompletedWithSkips) publish the whole store; on failure keep
+        # ONLY the diagnostic logs, so a partial/unusable capture never overwrites
+        # a previously-good store's payload (USMT\USMT.MIG) - the logs still come
+        # back for diagnosis.
+        if ($localStaged) {
+            # Local subject, local store: the capture sits in an isolated staging
+            # folder and the durable store has not been touched yet.
+            if ($scanDisposition -eq 'Failure') {
+                Write-Log "scanstate failed; the existing store (if any) at $storePath is untouched. Copying diagnostic logs to $failedLogPath ..." 'INFO'
+                $rc = Copy-MigStore -Direction 'Upload' -WorkPath $workPath -StorePath $failedLogPath `
+                    -File @('scan_all.log', 'list_all.log', 'prog_all.log', 'MigLog.xml')
+                if (-not (Test-UsmtRobocopyOk -ExitCode $rc)) {
+                    throw "robocopy failed (exit $rc) copying diagnostic logs to '$failedLogPath'. scanstate itself returned exit code $scanExit; the existing store was not modified."
+                }
+            } else {
+                Write-Log "Publishing the capture to $storePath ..." 'INFO'
+                try {
+                    Publish-UsmtLocalStore -StagingPath $workPath -StorePath $storePath
+                } catch {
+                    $keepStaging = Test-Path -LiteralPath $workPath
+                    if ($keepStaging) {
+                        Write-Log "The capture succeeded but could not be published. It has been kept at $workPath." 'ERROR'
+                    }
+                    throw
+                }
+                Write-Log "Store published." 'SUCCESS'
+            }
+        } elseif ($session -or ($workPath -ne $storePath)) {
             if ($scanDisposition -eq 'Failure') {
                 Write-Log "scanstate failed; transferring diagnostic logs only (not the payload) to $storePath ..." 'INFO'
                 $rc = Copy-MigStore -Direction 'Upload' -Session $session -ComputerName $sourceComputer `
@@ -267,13 +320,27 @@ try {
         # A genuine failure means no usable store was produced. Codes 0 and 3 both
         # leave a usable store (3 = some non-fatal items skipped by /c).
         if ($scanDisposition -eq 'Failure') {
-            throw "scanstate returned exit code $scanExit on '$subjectLabel'; no usable store was produced. Review scan_all.log in $storePath."
+            throw "scanstate returned exit code $scanExit on '$subjectLabel'; no usable store was produced. Review scan_all.log in $failureLogLocation."
         }
 
         Write-Log "Backup complete. Store: $storePath" 'SUCCESS'
     } finally {
         if ($session) {
             Remove-PSSession $session
+        }
+        # Remove this run's staging folder (a failed or aborted capture; after a
+        # publish it is already gone). Best effort: a cleanup problem must not
+        # mask the real outcome of the run.
+        if ($localStaged -and -not $keepStaging -and (Test-Path -LiteralPath $workPath)) {
+            try {
+                Remove-Item -LiteralPath $workPath -Recurse -Force -ErrorAction Stop
+            } catch {
+                Write-Log "Could not remove the staging folder $workPath ($($_.Exception.Message)). Delete it by hand." 'WARN'
+            }
+        }
+        if ($localStaged -and (Test-Path -LiteralPath $stagingRoot) -and
+            -not @(Get-ChildItem -LiteralPath $stagingRoot -Force).Count) {
+            Remove-Item -LiteralPath $stagingRoot -Force -ErrorAction SilentlyContinue
         }
     }
 } finally {

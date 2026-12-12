@@ -144,6 +144,9 @@ amd64/ MigStore/ Logs/  binaries, stores, logs (gitignored)
 
 ## Notes
 
+- A failed capture never replaces an existing store. Local captures are written to
+  `MigStore\.staging\` first and swapped into place only when scanstate returns 0 or 3;
+  the logs of a failed run are kept in `MigStore\<StoreName>.failed\<timestamp>\`.
 - `MigDocs.xml` scans **every fixed drive**, not just profiles; detach or exclude
   foreign data drives before capture.
 - LoadState applies settings even for apps not installed on the target (they lie
