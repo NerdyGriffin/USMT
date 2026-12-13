@@ -167,6 +167,9 @@ if (-not $isLocal) {
     # Local subject, network store: stage locally, then upload.
     $workPath = Join-Path $config.MigStoreLocalPath $storeName
 } else {
+    if ($storeName -ieq '.staging') {
+        throw "MigStoreName '.staging' is reserved for in-progress local captures. Choose another store name."
+    }
     # Local subject, local store: capture into a unique staging folder on the
     # store's own volume, then swap it into place only if the capture is usable.
     # scanstate /o must never write into the durable store directly - a failed
@@ -233,9 +236,12 @@ try {
     }
 
     # Set while the staging folder holds something not yet safely elsewhere (a
-    # usable capture that could not be published, or failure logs that could not
-    # be archived), so the cleanup below keeps it instead of deleting it.
+    # usable capture that could not be published, failure logs that could not
+    # be archived, or the logs of a capture that was interrupted before it
+    # returned an exit code), so the cleanup below keeps it instead of deleting it.
     $keepStaging = $false
+    # True from the moment scanstate is started until its result is classified.
+    $captureUnclassified = $false
 
     # scanstate leaves only its own destination out of the scan. The published
     # store now lives outside that destination, so exclude the whole store root
@@ -265,7 +271,13 @@ try {
         $staged = Copy-UsmtBinary -Session $session -BinPath $config.UsmtBinPath `
             -StagingPath $config.RemoteStagingPath -ExcludeXmlPath $excludeXmlPaths
 
-        # Capture.
+        # Capture. Keep staging from here until the outcome is dealt with: if the
+        # run is interrupted (Ctrl+C) or scanstate never returns an exit code,
+        # staging holds the only copy of the scanstate logs.
+        if ($localStaged) {
+            $keepStaging = $true
+            $captureUnclassified = $true
+        }
         $scanExit = Invoke-UsmtScanState -Session $session -BinPath $staged.BinPath `
             -StorePath $workPath -ExcludeXmlPath $staged.ExcludeXmlPath `
             -Verbosity $config.Verbosity -IncludeUser $includeUser `
@@ -275,6 +287,7 @@ try {
         # means the capture completed but some non-fatal errors were skipped - a
         # usable store, not a failure. Only other non-zero codes are fatal.
         $scanDisposition = Get-UsmtExitDisposition -ExitCode $scanExit
+        $captureUnclassified = $false
         # Where the scanstate logs of a failed run end up: beside the store for a
         # staged local capture, in the store folder itself otherwise.
         $failureLogLocation = if ($localStaged) { $failedLogPath } else { $storePath }
@@ -300,9 +313,8 @@ try {
             # folder and the durable store has not been touched yet.
             if ($scanDisposition -eq 'Failure') {
                 Write-Log "scanstate failed; the existing store (if any) at $storePath is untouched. Copying diagnostic logs to $failedLogPath ..." 'INFO'
-                # Keep staging until the logs are safely archived: if the copy
-                # fails or throws, staging holds the only copy of them.
-                $keepStaging = $true
+                # Staging is still kept here, until the logs are safely archived:
+                # if the copy fails or throws, it holds the only copy of them.
                 try {
                     $rc = Copy-MigStore -Direction 'Upload' -WorkPath $workPath -StorePath $failedLogPath `
                         -File @('scan_all.log', 'list_all.log', 'prog_all.log', 'MigLog.xml')
@@ -325,6 +337,7 @@ try {
                     }
                     throw
                 }
+                $keepStaging = $false
                 Write-Log "Store published." 'SUCCESS'
             }
         } elseif ($session -or ($workPath -ne $storePath)) {
@@ -359,6 +372,13 @@ try {
         # Remove this run's staging folder (a failed or aborted capture; after a
         # publish it is already gone). Best effort: a cleanup problem must not
         # mask the real outcome of the run.
+        if ($captureUnclassified -and (Test-Path -LiteralPath $workPath)) {
+            try {
+                Write-Log "The capture stopped before scanstate returned a result. The existing store (if any) is untouched; the partial capture and its logs have been kept at $workPath. Delete that folder once you have reviewed the logs." 'WARN'
+            } catch {
+                Write-Verbose "Could not log the retained staging path: $($_.Exception.Message)"
+            }
+        }
         if ($localStaged -and -not $keepStaging -and (Test-Path -LiteralPath $workPath)) {
             try {
                 Remove-Item -LiteralPath $workPath -Recurse -Force -ErrorAction Stop
