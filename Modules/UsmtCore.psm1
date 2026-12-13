@@ -645,11 +645,12 @@ function New-UsmtStoreExcludeXml {
         unconditionalExclude for "<StoreRoot>\* [*]" to pass to scanstate with /i:.
 
         Returns $true when the rule was written. Returns $false, writing nothing,
-        when no rule is needed or one cannot be expressed safely:
-          - the root is not on a local fixed drive (scanstate /localonly already
-            skips network and removable locations);
-          - the path contains characters that are special in a USMT pattern
-            (% * ? [ ]); a warning is written in that case.
+        when no rule is needed: the root is not on a local fixed drive (scanstate
+        /localonly already skips network and removable locations).
+
+        Throws when the root is on a fixed drive but contains characters that are
+        special in a USMT pattern (% * ? [ ]): no safe exclusion can be written for
+        it, so the capture is refused rather than risk collecting existing stores.
     .PARAMETER StoreRoot
         Local store root (e.g. <repo>\MigStore) to exclude, with everything in it.
     .PARAMETER Path
@@ -677,8 +678,7 @@ function New-UsmtStoreExcludeXml {
     }
 
     if ($root -match '[%*?\[\]]') {
-        Write-Warning "The store root '$root' contains characters that are special in a USMT pattern, so it cannot be excluded from the capture. If it lies inside a folder that is migrated, existing stores will be captured into the new one. Use a store root without % * ? [ ] to avoid this."
-        return $false
+        throw "The local store root '$root' contains characters that are special in a USMT pattern (% * ? [ ]), so it cannot be safely excluded from the capture and existing stores could be captured into the new one. Set MigStoreLocalPath to a path without those characters."
     }
 
     $pattern = [System.Security.SecurityElement]::Escape("$root\* [*]")

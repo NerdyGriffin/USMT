@@ -369,16 +369,9 @@ try {
         if ($storeExcludeXml -and (Test-Path -LiteralPath $storeExcludeXml)) {
             Remove-Item -LiteralPath $storeExcludeXml -Force -ErrorAction SilentlyContinue
         }
-        # Drop the shared staging root if nothing is left in it. A non-recursive
-        # delete fails (never prompts, never removes content) when another capture
-        # is using it, so there is no check-then-delete race.
-        if ($localStaged) {
-            try {
-                [System.IO.Directory]::Delete((Convert-Path -LiteralPath $stagingRoot), $false)
-            } catch {
-                Write-Verbose "Staging root $stagingRoot was left in place: $($_.Exception.Message)"
-            }
-        }
+        # The shared .staging root itself is deliberately left in place, even
+        # when empty: another capture may be about to write into it, and deleting
+        # it here would make that run fail during setup.
     }
 } finally {
     Stop-UsmtLog
