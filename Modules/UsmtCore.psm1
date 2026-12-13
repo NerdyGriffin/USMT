@@ -634,25 +634,36 @@ function Publish-UsmtLocalStore {
 function New-UsmtStoreExcludeXml {
     <#
     .SYNOPSIS
-        Writes a per-run exclude rule that keeps the local store root out of the
-        capture.
+        Writes a per-run exclude rule that keeps migration stores under the local
+        store root out of the capture.
     .DESCRIPTION
         A staged local capture writes to <StoreRoot>\.staging\<unique>, and
         scanstate only leaves its own destination out of the scan. If the store
         root sits in a location the migration XML collects (e.g. under a profile's
         Documents folder), the published store and other stores beside it would be
-        captured into the new store, which then grows on every run. This writes an
-        unconditionalExclude for "<StoreRoot>\* [*]" to pass to scanstate with /i:.
+        captured into the new store, which then grows on every run.
+
+        This writes an unconditionalExclude, to pass to scanstate with /i:, for the
+        toolkit's own folders under the root only - never the root as a whole, so
+        user data that happens to live beside the stores is still captured:
+          - <StoreRoot>\.staging                (in-progress captures)
+          - <StoreRoot>\<StoreName>             (the store being replaced)
+          - <StoreRoot>\<StoreName>.failed      (logs of failed captures)
+          - every other folder directly under the root that holds USMT\USMT.MIG
+            (stores of other machines, or one left aside by an interrupted swap)
 
         Returns $true when the rule was written. Returns $false, writing nothing,
         when no rule is needed: the root is not on a local fixed drive (scanstate
         /localonly already skips network and removable locations).
 
-        Throws when the root is on a fixed drive but contains characters that are
-        special in a USMT pattern (% * ? [ ]): no safe exclusion can be written for
-        it, so the capture is refused rather than risk collecting existing stores.
+        Throws when a folder to exclude is on a fixed drive but its path contains
+        characters that are special in a USMT pattern (% * ? [ ]): no safe
+        exclusion can be written for it, so the capture is refused rather than
+        risk collecting existing stores.
     .PARAMETER StoreRoot
-        Local store root (e.g. <repo>\MigStore) to exclude, with everything in it.
+        Local store root (e.g. <repo>\MigStore).
+    .PARAMETER StoreName
+        Name of the store this run captures (its folder under StoreRoot).
     .PARAMETER Path
         File to write the rule to. Its folder must exist.
     #>
@@ -661,6 +672,9 @@ function New-UsmtStoreExcludeXml {
     param (
         [Parameter(Mandatory)]
         [string]$StoreRoot,
+
+        [Parameter(Mandatory)]
+        [string]$StoreName,
 
         [Parameter(Mandatory)]
         [string]$Path
@@ -677,22 +691,38 @@ function New-UsmtStoreExcludeXml {
         return $false
     }
 
-    if ($root -match '[%*?\[\]]') {
-        throw "The local store root '$root' contains characters that are special in a USMT pattern (% * ? [ ]), so it cannot be safely excluded from the capture and existing stores could be captured into the new one. Set MigStoreLocalPath to a path without those characters."
+    # The toolkit's own folders, then any other store found beside them.
+    $names = @('.staging', $StoreName, "$StoreName.failed")
+    if (Test-Path -LiteralPath $root -PathType Container) {
+        foreach ($dir in @(Get-ChildItem -LiteralPath $root -Directory -Force)) {
+            $payload = Join-Path (Join-Path $dir.FullName 'USMT') 'USMT.MIG'
+            if (($names -notcontains $dir.Name) -and (Test-Path -LiteralPath $payload -PathType Leaf)) {
+                $names += $dir.Name
+            }
+        }
     }
 
-    $pattern = [System.Security.SecurityElement]::Escape("$root\* [*]")
+    $patternLines = @()
+    foreach ($name in $names) {
+        $folder = Join-Path $root $name
+        if ($folder -match '[%*?\[\]]') {
+            throw "The store folder '$folder' contains characters that are special in a USMT pattern (% * ? [ ]), so it cannot be safely excluded from the capture and existing stores could be captured into the new one. Use a MigStoreLocalPath and store names without those characters."
+        }
+        $patternLines += '            <pattern type="File">{0}</pattern>' -f [System.Security.SecurityElement]::Escape("$folder\* [*]")
+    }
+    $patterns = $patternLines -join "`r`n"
+
     $xml = @"
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Generated per run by Backup-UserState.ps1. Keeps the migration store root out of the capture. -->
+<!-- Generated per run by Backup-UserState.ps1. Keeps existing migration stores out of the capture. -->
 <migration urlid="http://www.microsoft.com/migration/1.0/migxmlext/exclude_migstore_root">
   <component type="Documents" context="UserAndSystem">
-    <displayName>Exclude the migration store root</displayName>
+    <displayName>Exclude existing migration stores</displayName>
     <role role="Data">
       <rules>
         <unconditionalExclude>
           <objectSet>
-            <pattern type="File">$pattern</pattern>
+$patterns
           </objectSet>
         </unconditionalExclude>
       </rules>

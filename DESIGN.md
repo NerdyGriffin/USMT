@@ -173,11 +173,14 @@ path, and the store is only replaced after the exit code is classified as usable
   store folder is in use, the failure logs could not be copied out, or the run was
   interrupted before scanstate returned an exit code): then it is
   kept and its path is logged. Because the published store is no longer scanstate's
-  destination, each run also passes a generated exclude rule for
-  `<MigStoreLocalPath>\* [*]` (`New-UsmtStoreExcludeXml`), so a store root inside a
-  migrated folder is not captured into the new store. A fixed-drive store root
-  containing USMT pattern characters (`% * ? [ ]`) cannot be excluded safely, so the
-  run is refused before capture. The shared `.staging` folder itself is never
+  destination, each run also passes a generated exclude rule
+  (`New-UsmtStoreExcludeXml`) for the store folders under the root: `.staging`,
+  `<StoreName>`, `<StoreName>.failed`, and any other folder there holding
+  `USMT\USMT.MIG`. A store root inside a migrated folder is then not captured into
+  the new store. The root as a whole is never excluded, so user data beside the
+  stores is still captured. A fixed-drive store folder whose path contains USMT
+  pattern characters (`% * ? [ ]`) cannot be excluded safely, so the run is refused
+  before capture. The shared `.staging` folder itself is never
   deleted, so concurrent captures cannot pull it out from under each other.
 
 ## Setup.ps1

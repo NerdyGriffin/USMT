@@ -244,20 +244,22 @@ try {
     $captureUnclassified = $false
 
     # scanstate leaves only its own destination out of the scan. The published
-    # store now lives outside that destination, so exclude the whole store root
-    # for this run; otherwise a root inside a migrated folder (e.g. Documents)
-    # would have the existing store captured into the new one on every run.
+    # store now lives outside that destination, so exclude the store folders
+    # under the root for this run; otherwise a root inside a migrated folder
+    # (e.g. Documents) would have the existing store captured into the new one
+    # on every run. Only store folders are excluded, never the root as a whole,
+    # so user data that lives beside the stores is still captured.
     $storeExcludeXml = $null
     if ($localStaged) {
         if (-not (Test-Path -LiteralPath $stagingRoot)) {
             New-Item -Path $stagingRoot -ItemType Directory -Force | Out-Null
         }
         $candidate = "$workPath.exclude.xml"
-        if (New-UsmtStoreExcludeXml -StoreRoot $storeRoot -Path $candidate) {
+        if (New-UsmtStoreExcludeXml -StoreRoot $storeRoot -StoreName $storeName -Path $candidate) {
             $storeExcludeXml = $candidate
             Test-UsmtXmlFile -Path $storeExcludeXml | Out-Null
             $excludeXmlPaths += $storeExcludeXml
-            Write-Log "Excluding the store root $storeRoot from the capture." 'INFO'
+            Write-Log "Excluding existing migration stores under $storeRoot from the capture." 'INFO'
         }
     }
 
