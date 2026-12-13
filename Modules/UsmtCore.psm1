@@ -553,6 +553,190 @@ function Copy-MigStore {
     return $rc
 }
 
+function Publish-UsmtLocalStore {
+    <#
+    .SYNOPSIS
+        Publishes a staged local capture to the durable store by swapping folders.
+    .DESCRIPTION
+        Local-mode captures are written to an isolated staging folder so scanstate
+        /o can never overwrite a previously-good store before the result is known.
+        This replaces the durable store with that staging folder using same-volume
+        renames, so the store is never left half-written:
+
+          1. the existing store (if any) is renamed aside,
+          2. the staging folder is renamed into place,
+          3. the old store is deleted.
+
+        If step 2 fails the old store is renamed back and the error is rethrown;
+        the staging folder is left for the caller. A failure to delete the old
+        store in step 3 is only a warning - the new store is already live.
+
+        The staging folder must be on the same volume as the store (a rename, not
+        a copy). Call this only for a usable capture (Success/CompletedWithSkips).
+    .PARAMETER StagingPath
+        Folder scanstate captured into (holds USMT\USMT.MIG and the logs).
+    .PARAMETER StorePath
+        Durable store folder to replace.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$StagingPath,
+
+        [Parameter(Mandatory)]
+        [string]$StorePath
+    )
+
+    # .NET resolves relative paths against the process directory, not the
+    # PowerShell location, so make both absolute first.
+    $staging = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($StagingPath)
+    $store   = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($StorePath)
+
+    $payload = Join-Path (Join-Path $staging 'USMT') 'USMT.MIG'
+    if (-not (Test-Path -LiteralPath $payload -PathType Leaf)) {
+        throw "Cannot publish '$staging': it does not contain USMT\USMT.MIG. The store '$store' was left untouched."
+    }
+
+    $previous = $null
+    if (Test-Path -LiteralPath $store) {
+        $previous = '{0}.previous-{1}' -f $store.TrimEnd('\'), ([guid]::NewGuid().ToString('N').Substring(0, 8))
+        try {
+            [System.IO.Directory]::Move($store, $previous)
+        } catch {
+            throw "Could not move the existing store '$store' aside ($($_.Exception.GetBaseException().Message)). Close anything using that folder and re-run. The store was left untouched."
+        }
+    }
+
+    try {
+        [System.IO.Directory]::Move($staging, $store)
+    } catch {
+        $cause = $_.Exception.GetBaseException().Message
+        if ($previous) {
+            try {
+                [System.IO.Directory]::Move($previous, $store)
+            } catch {
+                throw "Could not move the new capture '$staging' into '$store' ($cause), and the previous store could not be moved back ($($_.Exception.GetBaseException().Message)). The previous store is at '$previous'."
+            }
+            throw "Could not move the new capture '$staging' into '$store' ($cause). The previous store was put back unchanged."
+        }
+        throw "Could not move the new capture '$staging' into '$store' ($cause)."
+    }
+
+    if ($previous) {
+        try {
+            Remove-Item -LiteralPath $previous -Recurse -Force -ErrorAction Stop
+        } catch {
+            Write-Warning "The new store is in place, but the replaced store could not be deleted ($($_.Exception.GetBaseException().Message)). Delete '$previous' by hand."
+        }
+    }
+}
+
+function New-UsmtStoreExcludeXml {
+    <#
+    .SYNOPSIS
+        Writes a per-run exclude rule that keeps migration stores under the local
+        store root out of the capture.
+    .DESCRIPTION
+        A staged local capture writes to <StoreRoot>\.staging\<unique>, and
+        scanstate only leaves its own destination out of the scan. If the store
+        root sits in a location the migration XML collects (e.g. under a profile's
+        Documents folder), the published store and other stores beside it would be
+        captured into the new store, which then grows on every run.
+
+        This writes an unconditionalExclude, to pass to scanstate with /i:, for the
+        toolkit's own folders under the root only - never the root as a whole, so
+        user data that happens to live beside the stores is still captured:
+          - <StoreRoot>\.staging                (in-progress captures)
+          - <StoreRoot>\<StoreName>             (the store being replaced)
+          - <StoreRoot>\<StoreName>.failed      (logs of failed captures)
+          - every other folder directly under the root that holds USMT\USMT.MIG
+            (stores of other machines, or one left aside by an interrupted swap)
+
+        Returns $true when the rule was written. Returns $false, writing nothing,
+        when no rule is needed: the root is not on a local fixed drive (scanstate
+        /localonly already skips network and removable locations).
+
+        Throws when a folder to exclude is on a fixed drive but its path contains
+        characters that are special in a USMT pattern (% * ? [ ]): no safe
+        exclusion can be written for it, so the capture is refused rather than
+        risk collecting existing stores.
+    .PARAMETER StoreRoot
+        Local store root (e.g. <repo>\MigStore).
+    .PARAMETER StoreName
+        Name of the store this run captures (its folder under StoreRoot).
+    .PARAMETER Path
+        File to write the rule to. Its folder must exist.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory)]
+        [string]$StoreRoot,
+
+        [Parameter(Mandatory)]
+        [string]$StoreName,
+
+        [Parameter(Mandatory)]
+        [string]$Path
+    )
+
+    # Drop redundant trailing separators, but keep the one on a drive root:
+    # 'C:\' must stay 'C:\', not become the drive-relative 'C:'.
+    $root = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($StoreRoot).TrimEnd('\')
+    if ($root -match '^[A-Za-z]:$') { $root += '\' }
+    $file = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($Path)
+
+    if ($root -notmatch '^[A-Za-z]:\\') { return $false }
+    try {
+        $drive = New-Object System.IO.DriveInfo ($root.Substring(0, 2))
+        if ($drive.DriveType -ne [System.IO.DriveType]::Fixed) { return $false }
+    } catch {
+        return $false
+    }
+
+    # The toolkit's own folders, then any other store found beside them.
+    $names = @('.staging', $StoreName, "$StoreName.failed")
+    if (Test-Path -LiteralPath $root -PathType Container) {
+        foreach ($dir in @(Get-ChildItem -LiteralPath $root -Directory -Force)) {
+            $payload = Join-Path (Join-Path $dir.FullName 'USMT') 'USMT.MIG'
+            if (($names -notcontains $dir.Name) -and (Test-Path -LiteralPath $payload -PathType Leaf)) {
+                $names += $dir.Name
+            }
+        }
+    }
+
+    $patternLines = @()
+    foreach ($name in $names) {
+        $folder = Join-Path $root $name
+        if ($folder -match '[%*?\[\]]') {
+            throw "The store folder '$folder' contains characters that are special in a USMT pattern (% * ? [ ]), so it cannot be safely excluded from the capture and existing stores could be captured into the new one. Use a MigStoreLocalPath and store names without those characters."
+        }
+        $patternLines += '            <pattern type="File">{0}</pattern>' -f [System.Security.SecurityElement]::Escape("$folder\* [*]")
+    }
+    $patterns = $patternLines -join "`r`n"
+
+    $xml = @"
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Generated per run by Backup-UserState.ps1. Keeps existing migration stores out of the capture. -->
+<migration urlid="http://www.microsoft.com/migration/1.0/migxmlext/exclude_migstore_root">
+  <component type="Documents" context="UserAndSystem">
+    <displayName>Exclude existing migration stores</displayName>
+    <role role="Data">
+      <rules>
+        <unconditionalExclude>
+          <objectSet>
+$patterns
+          </objectSet>
+        </unconditionalExclude>
+      </rules>
+    </role>
+  </component>
+</migration>
+"@
+    [System.IO.File]::WriteAllText($file, $xml, (New-Object System.Text.UTF8Encoding $false))
+    return $true
+}
+
 #endregion
 
 #region scanstate / loadstate
@@ -843,5 +1027,7 @@ Export-ModuleMember -Function `
     Test-UsmtRemoteWrite, `
     Resolve-UsmtTransferMethod, `
     Copy-MigStore, `
+    Publish-UsmtLocalStore, `
+    New-UsmtStoreExcludeXml, `
     Invoke-UsmtScanState, `
     Invoke-UsmtLoadState
