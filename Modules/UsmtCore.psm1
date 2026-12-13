@@ -680,7 +680,10 @@ function New-UsmtStoreExcludeXml {
         [string]$Path
     )
 
+    # Drop redundant trailing separators, but keep the one on a drive root:
+    # 'C:\' must stay 'C:\', not become the drive-relative 'C:'.
     $root = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($StoreRoot).TrimEnd('\')
+    if ($root -match '^[A-Za-z]:$') { $root += '\' }
     $file = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($Path)
 
     if ($root -notmatch '^[A-Za-z]:\\') { return $false }
